@@ -25,7 +25,7 @@ internal/controllers/voltgo          81
 internal/publishers                  90
 internal/publishers/file             92
 internal/publishers/mqtt             73
-internal/publishers/remotewrite      84
+internal/publishers/remotewrite      86
 internal/publishers/sns              40
 internal/publishers/solace           34
 

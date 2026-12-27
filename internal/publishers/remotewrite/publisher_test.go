@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -210,7 +211,10 @@ func TestParseMetric(t *testing.T) {
 	}
 }
 
-func TestPublishWithMockServer(t *testing.T) {
+// newWriteServer records decoded batches, replying with firstStatus once and
+// HTTP 200 thereafter. Publish and Close send synchronously.
+func newWriteServer(t *testing.T, firstStatus int) (string, func() []receivedRequest) {
+	t.Helper()
 	// Track requests received by the mock server
 	var receivedRequests []receivedRequest
 	var mu sync.Mutex
@@ -249,14 +253,28 @@ func TestPublishWithMockServer(t *testing.T) {
 			writeRequest: writeRequest,
 		})
 
-		w.WriteHeader(http.StatusOK)
+		if len(receivedRequests) == 1 {
+			w.WriteHeader(firstStatus)
+		} else {
+			w.WriteHeader(http.StatusOK)
+		}
 	}))
-	defer server.Close()
+	t.Cleanup(server.Close)
+
+	return server.URL, func() []receivedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(receivedRequests)
+	}
+}
+
+func TestPublishWithMockServer(t *testing.T) {
+	url, requests := newWriteServer(t, http.StatusOK)
 
 	// Create publisher with mock server URL
 	config := &Configuration{
 		Enabled: true,
-		URL:     server.URL,
+		URL:     url,
 		BasicAuth: &BasicAuthConfig{
 			Username: "testuser",
 			Password: "testpass",
@@ -293,13 +311,8 @@ func TestPublishWithMockServer(t *testing.T) {
 		publisher.Publish(m.topicSuffix, m.payload)
 	}
 
-	// Wait a bit for async processing
-	time.Sleep(100 * time.Millisecond)
-
 	// Verify requests were received
-	mu.Lock()
-	defer mu.Unlock()
-
+	receivedRequests := requests()
 	assert.Equal(t, 1, len(receivedRequests), "Expected 1 batch request")
 
 	if len(receivedRequests) > 0 {
@@ -379,59 +392,76 @@ func TestPublishWithBearerToken(t *testing.T) {
 	assert.Equal(t, "Bearer mytoken123", receivedAuth)
 }
 
-func TestPublishError(t *testing.T) {
-	// Track requests received by the server despite returning errors
-	var requestCount int
-	var mu sync.Mutex
-
-	// Server that returns error
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		mu.Lock()
-		requestCount++
-		mu.Unlock()
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("Internal server error")) // nolint:errcheck // Test code
-	}))
-	defer server.Close()
-
-	config := &Configuration{
-		Enabled: true,
-		URL:     server.URL,
+// Each metric in these batches has a distinct name and a single sample.
+func assertBatch(t *testing.T, req receivedRequest, want map[string]float64) {
+	t.Helper()
+	require.Len(t, req.writeRequest.Timeseries, len(want))
+	got := make(map[string]float64)
+	for _, series := range req.writeRequest.Timeseries {
+		require.Len(t, series.Samples, 1)
+		for _, label := range series.Labels {
+			if label.Name == "__name__" {
+				got[label.Value] = series.Samples[0].Value
+			}
+		}
 	}
+	assert.Equal(t, want, got)
+}
 
-	publisher, err := NewPublisher(config, "controller-1")
+func TestCloseFlushesPartialBatch(t *testing.T) {
+	url, requests := newWriteServer(t, http.StatusOK)
+	publisher, err := NewPublisher(&Configuration{Enabled: true, URL: url}, "controller-1")
+	require.NoError(t, err)
+	publisher.batchTimeout = time.Hour
+
+	publisher.Publish("controller-1/epever/battery-voltage", `{"value":12.4,"timestamp":1699000000}`)
+	publisher.Publish("controller-1/epever/battery-soc", `{"value":85,"timestamp":1699000000}`)
+	require.Empty(t, requests())
+
+	publisher.Close()
+	got := requests()
+	require.Len(t, got, 1)
+	assertBatch(t, got[0], map[string]float64{"epever_battery_voltage": 12.4, "epever_battery_soc": 85})
+}
+
+func TestPublishFlushesOnTimeout(t *testing.T) {
+	url, requests := newWriteServer(t, http.StatusOK)
+	publisher, err := NewPublisher(&Configuration{Enabled: true, URL: url}, "controller-1")
 	require.NoError(t, err)
 	defer publisher.Close()
+	publisher.batchTimeout = time.Hour
 
-	// First batch: publish enough metrics to trigger batch send
-	for i := 0; i < 12; i++ {
-		publisher.Publish(
-			fmt.Sprintf("controller-1/epever/metric-%d", i),
-			fmt.Sprintf(`{"value": %d, "unit": "test", "timestamp": 1699000000}`, i),
-		)
+	publisher.Publish("controller-1/epever/battery-soc", `{"value":85,"timestamp":1699000000}`)
+	require.Empty(t, requests())
+
+	// Age the batch without sleeping. The next Publish must flush both samples.
+	publisher.lastPublishTime = time.Now().Add(-2 * publisher.batchTimeout)
+	publisher.Publish("controller-1/epever/collection-failure", `{"value":1,"timestamp":1699000001}`)
+	got := requests()
+	require.Len(t, got, 1)
+	assertBatch(t, got[0], map[string]float64{"epever_battery_soc": 85, "epever_collection_failure": 1})
+}
+
+func TestPublishError(t *testing.T) {
+	url, requests := newWriteServer(t, http.StatusInternalServerError)
+	publisher, err := NewPublisher(&Configuration{Enabled: true, URL: url}, "controller-1")
+	require.NoError(t, err)
+	defer publisher.Close()
+	publisher.batchTimeout = time.Hour
+
+	// The second request must contain only fresh samples after the first fails.
+	for batch, prefix := range []string{"first", "second"} {
+		want := make(map[string]float64)
+		for i := 0; i < 12; i++ {
+			name := fmt.Sprintf("%s_%d", prefix, i)
+			want["epever_"+name] = float64(i)
+			publisher.Publish("controller-1/epever/"+name, fmt.Sprintf(`{"value":%d,"timestamp":1699000000}`, i))
+		}
+
+		got := requests()
+		require.Len(t, got, batch+1)
+		assertBatch(t, got[batch], want)
 	}
-
-	time.Sleep(100 * time.Millisecond)
-
-	mu.Lock()
-	firstCount := requestCount
-	mu.Unlock()
-	assert.GreaterOrEqual(t, firstCount, 1, "Server should have received at least one request despite returning 500")
-
-	// Second batch: publisher should still function after errors
-	for i := 0; i < 12; i++ {
-		publisher.Publish(
-			fmt.Sprintf("controller-1/epever/metric-%d", i),
-			fmt.Sprintf(`{"value": %d, "unit": "test", "timestamp": 1699000000}`, i),
-		)
-	}
-
-	time.Sleep(100 * time.Millisecond)
-
-	mu.Lock()
-	finalCount := requestCount
-	mu.Unlock()
-	assert.Greater(t, finalCount, firstCount, "Publisher should continue sending requests after errors")
 }
 
 func TestToFloat64(t *testing.T) {
