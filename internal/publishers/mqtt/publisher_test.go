@@ -1,8 +1,10 @@
 package mqtt
 
 import (
+	"bytes"
 	"io"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,19 +14,17 @@ import (
 
 // Mock implementation of mqtt.Token
 type MockToken struct {
-	waitResult    bool
-	errorResult   error
-	waitTimeoutMS int // Time to wait before returning from WaitTimeout
+	waitResult  bool
+	errorResult error
+	waitTimeout time.Duration // Duration passed to WaitTimeout
 }
 
 func (m *MockToken) Wait() bool {
 	return m.waitResult
 }
 
-func (m *MockToken) WaitTimeout(_ time.Duration) bool {
-	if m.waitTimeoutMS > 0 {
-		time.Sleep(time.Duration(m.waitTimeoutMS) * time.Millisecond)
-	}
+func (m *MockToken) WaitTimeout(timeout time.Duration) bool {
+	m.waitTimeout = timeout
 	return m.waitResult
 }
 
@@ -221,8 +221,7 @@ func TestPublish_TopicFormation(t *testing.T) {
 func TestPublish_Timeout(t *testing.T) {
 	mockClient := &MockMQTTClient{
 		publishToken: &MockToken{
-			waitResult:    false, // Simulate timeout
-			waitTimeoutMS: 100,   // Wait 100ms to simulate delay
+			waitResult: false, // Simulate timeout
 		},
 	}
 
@@ -231,18 +230,23 @@ func TestPublish_Timeout(t *testing.T) {
 		topicPrefix: "solar",
 	}
 
-	start := time.Now()
-	pub.Publish("test/topic", "payload")
-	elapsed := time.Since(start)
+	var buf bytes.Buffer
+	origOutput := logrus.StandardLogger().Out
+	logrus.SetOutput(&buf)
+	defer logrus.SetOutput(origOutput)
 
-	// Should wait for timeout (we use 100ms in mock, but actual timeout is 5s)
-	// The test should complete relatively quickly since we return false quickly
-	if elapsed > 6*time.Second {
-		t.Errorf("Publish took too long: %v", elapsed)
+	pub.Publish("test/topic", "payload")
+
+	if mockClient.publishToken.waitTimeout != 5*time.Second {
+		t.Errorf("Expected WaitTimeout to be called with 5s, got: %v", mockClient.publishToken.waitTimeout)
 	}
 
 	if len(mockClient.publishCalls) != 1 {
 		t.Errorf("Expected 1 publish call, got: %d", len(mockClient.publishCalls))
+	}
+
+	if !strings.Contains(buf.String(), "timeout waiting for publish for test/topic collector") {
+		t.Errorf("Expected timeout log message, got: %s", buf.String())
 	}
 }
 
@@ -259,11 +263,20 @@ func TestPublish_Error(t *testing.T) {
 		topicPrefix: "solar",
 	}
 
+	var buf bytes.Buffer
+	origOutput := logrus.StandardLogger().Out
+	logrus.SetOutput(&buf)
+	defer logrus.SetOutput(origOutput)
+
 	// Should log error but not panic
 	pub.Publish("test/topic", "payload")
 
 	if len(mockClient.publishCalls) != 1 {
 		t.Errorf("Expected 1 publish call, got: %d", len(mockClient.publishCalls))
+	}
+
+	if !strings.Contains(buf.String(), "failed to publish: "+mqtt.ErrNotConnected.Error()) {
+		t.Errorf("Expected publish failure log containing %v, got: %s", mqtt.ErrNotConnected, buf.String())
 	}
 }
 
